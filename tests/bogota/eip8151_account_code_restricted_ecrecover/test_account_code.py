@@ -13,6 +13,7 @@ import pytest
 from execution_testing import (
     EOA,
     Account,
+    Address,
     Alloc,
     AuthorizationTuple,
     BalAccountExpectation,
@@ -28,6 +29,7 @@ from execution_testing import (
 
 from .helpers import (
     CONTRACT_CODE,
+    ECDSA_DISABLED_MARKER,
     INPUT_SIZE,
     OUTPUT_OFFSET,
     SENTINEL,
@@ -112,16 +114,50 @@ def test_permitted_code(
     state_test(pre=pre, post={caller: Account(storage=storage)}, tx=tx)
 
 
+def fund_designated_signer(
+    pre: Alloc, designation: str, target: Address
+) -> EOA:
+    """Fund a signer whose code is the named designation of `target`."""
+    if designation == "delegation":
+        return pre.fund_eoa(delegation=target)
+    elif designation == "ecdsa-disabled":
+        return pre.fund_eoa(code=ECDSA_DISABLED_MARKER + target)
+    else:
+        raise ValueError(f"unknown designation: {designation}")
+
+
+designation_cases = pytest.mark.parametrize(
+    "designation,signer_returned",
+    [
+        pytest.param("delegation", True, id="delegation"),
+        pytest.param(
+            "ecdsa-disabled",
+            False,
+            id="ecdsa-disabled",
+            marks=pytest.mark.pre_alloc_mutable,
+        ),
+    ],
+)
+"""
+Code that names another address: a delegation designation, whose signer is
+returned, and an EIP-7851 designation, whose signer is withheld.
+"""
+
+
+@designation_cases
 def test_delegation_target_not_read(
     state_test: StateTestFiller,
     pre: Alloc,
+    designation: str,
+    signer_returned: bool,
 ) -> None:
     """
-    Test that recovering a delegated signer reads only the signer's raw
-    code, leaving the delegation target out of the block access list.
+    Test that recovering a signer whose code names another address reads
+    only the signer's raw code, leaving that address out of the block
+    access list.
     """
     target = pre.deploy_contract(Op.STOP)
-    signer = pre.fund_eoa(delegation=target)
+    signer = fund_designated_signer(pre, designation, target)
 
     storage = Storage()
     caller = pre.deploy_contract(
@@ -129,7 +165,10 @@ def test_delegation_target_not_read(
         + Op.MSTORE(OUTPUT_OFFSET, SENTINEL)
         + Op.SSTORE(storage.store_next(1, "success"), recover())
         + Op.SSTORE(
-            storage.store_next(signer, "output"), Op.MLOAD(OUTPUT_OFFSET)
+            storage.store_next(
+                signer if signer_returned else SENTINEL, "output"
+            ),
+            Op.MLOAD(OUTPUT_OFFSET),
         )
     )
 
@@ -152,17 +191,20 @@ def test_delegation_target_not_read(
     )
 
 
+@designation_cases
 def test_delegation_target_stays_cold(
     state_test: StateTestFiller,
     pre: Alloc,
     fork: Fork,
+    designation: str,
+    signer_returned: bool,
 ) -> None:
     """
-    Test that recovering a delegated signer leaves the delegation target
-    cold.
+    Test that recovering a signer whose code names another address leaves
+    that address cold.
     """
     target = pre.deploy_contract(Op.STOP)
-    signer = pre.fund_eoa(delegation=target)
+    signer = fund_designated_signer(pre, designation, target)
 
     balance = Op.BALANCE(target)
     cold_balance = Op.BALANCE.with_metadata(address_warm=False)
@@ -172,7 +214,10 @@ def test_delegation_target_stays_cold(
         + Op.MSTORE(OUTPUT_OFFSET, SENTINEL)
         + Op.SSTORE(storage.store_next(1, "success"), recover())
         + Op.SSTORE(
-            storage.store_next(signer, "output"), Op.MLOAD(OUTPUT_OFFSET)
+            storage.store_next(
+                signer if signer_returned else SENTINEL, "output"
+            ),
+            Op.MLOAD(OUTPUT_OFFSET),
         )
         + CodeGasMeasure(
             code=balance,

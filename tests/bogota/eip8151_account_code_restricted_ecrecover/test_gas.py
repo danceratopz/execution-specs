@@ -34,6 +34,7 @@ from ...frontier.precompiles.spec import EcrecoverInput
 from .helpers import (
     CONTRACT_CODE,
     DIGEST,
+    ECDSA_DISABLED_MARKER,
     INPUT_SIZE,
     OUTPUT_OFFSET,
     SENTINEL,
@@ -49,6 +50,37 @@ REFERENCE_SPEC_VERSION = ref_spec_8151.version
 pytestmark = pytest.mark.valid_from("EIP8151")
 
 
+def fund_signer_as(pre: Alloc, signer_code: str) -> EOA:
+    """Fund a signer holding the kind of code the case names."""
+    if signer_code == "balance-only":
+        return pre.fund_eoa()
+    elif signer_code == "ecdsa-disabled":
+        return pre.fund_eoa(
+            code=ECDSA_DISABLED_MARKER + pre.deploy_contract(Op.STOP)
+        )
+    elif signer_code == "contract":
+        return pre.fund_eoa(code=CONTRACT_CODE)
+    else:
+        raise ValueError(f"unknown signer_code: {signer_code}")
+
+
+signer_code_cases = pytest.mark.parametrize(
+    "signer_code",
+    [
+        pytest.param("balance-only", id="balance-only"),
+        pytest.param(
+            "ecdsa-disabled",
+            id="ecdsa-disabled",
+            marks=pytest.mark.pre_alloc_mutable,
+        ),
+        pytest.param(
+            "contract", id="contract", marks=pytest.mark.pre_alloc_mutable
+        ),
+    ],
+)
+"""A signer that is returned, and two that are withheld for their code."""
+
+
 @pytest.mark.parametrize(
     "priced_as_recovered,gas_delta,call_succeeds",
     [
@@ -59,13 +91,7 @@ pytestmark = pytest.mark.valid_from("EIP8151")
         pytest.param(False, -1, False, id="base-minus-one"),
     ],
 )
-@pytest.mark.parametrize(
-    "signer_has_code",
-    [
-        pytest.param(False, id="balance-only"),
-        pytest.param(True, id="contract", marks=pytest.mark.pre_alloc_mutable),
-    ],
-)
+@signer_code_cases
 @pytest.mark.parametrize(
     "address_warm",
     [
@@ -80,7 +106,7 @@ def test_exact_gas_boundary(
     fork: Fork,
     call_opcode: Op,
     address_warm: bool,
-    signer_has_code: bool,
+    signer_code: str,
     priced_as_recovered: bool,
     gas_delta: int,
     call_succeeds: bool,
@@ -90,10 +116,10 @@ def test_exact_gas_boundary(
     to the recovered address and the code read, and runs out of gas with one
     less or with the base fee alone.
     """
-    signer = fund_signer(pre, has_code=signer_has_code)
+    signer = fund_signer_as(pre, signer_code)
     # A withheld address returns empty output, as does a call that runs out
     # of gas, leaving the sentinel.
-    if call_succeeds and not signer_has_code:
+    if call_succeeds and signer_code == "balance-only":
         output_word = int.from_bytes(signer)
     else:
         output_word = SENTINEL

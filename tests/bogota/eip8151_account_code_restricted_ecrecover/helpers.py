@@ -26,6 +26,13 @@ SENTINEL = 2**256 - 1
 CONTRACT_CODE = Op.SSTORE(0, 1) + Op.STOP
 """Code other than a delegation designation, so its signer is withheld."""
 
+ECDSA_DISABLED_MARKER = bytes.fromhex("ef0101")
+"""
+Marker of an [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851)
+ECDSA-disabled designation, `0xef0101 || address`: code as long as a
+delegation designation, whose signer is withheld.
+"""
+
 VOUCH_CODE = Op.TSTORE(Op.CALLDATALOAD(0), Op.CALLDATALOAD(32)) + Op.STOP
 """
 Code of a signer that writes the value in its second call data word to the

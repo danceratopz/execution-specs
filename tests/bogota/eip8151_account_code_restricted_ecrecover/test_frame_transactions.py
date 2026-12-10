@@ -10,6 +10,8 @@ and a proof frame leaves its signer cold. A frame that succeeds leaves the
 accounts it accessed warm for the frames after it.
 """
 
+from typing import Callable
+
 import pytest
 from execution_testing import (
     Account,
@@ -20,6 +22,7 @@ from execution_testing import (
     Conditional,
     Fork,
     Frame,
+    FrameOutcome,
     Op,
     StateTestFiller,
     Storage,
@@ -36,7 +39,7 @@ from .helpers import (
     recover,
     signed_input,
 )
-from .spec import ref_spec_8151
+from .spec import Spec, ref_spec_8151
 
 REFERENCE_SPEC_GIT_PATH = ref_spec_8151.git_path
 REFERENCE_SPEC_VERSION = ref_spec_8151.version
@@ -254,7 +257,192 @@ def test_earlier_frame_warms_signer(
         ],
     )
 
-    state_test(pre=pre, post={probe: Account(storage=storage)}, tx=tx)
+    # The helper's read of the signer stays recorded when its frame
+    # reverts.
+    state_test(
+        pre=pre,
+        post={probe: Account(storage=storage)},
+        tx=tx,
+        expected_block_access_list=BlockAccessListExpectation(
+            account_expectations={signer: BalAccountExpectation.empty()}
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "gas_delta,call_succeeds",
+    [
+        pytest.param(0, True, id="exact"),
+        pytest.param(-1, False, id="minus-one"),
+    ],
+)
+@pytest.mark.parametrize(
+    "terminator_exit,signer_warm",
+    [
+        pytest.param(Op.STOP, True, id="committed"),
+        # The frame that recovered the signer succeeded, and the batch
+        # then undid it.
+        pytest.param(Op.REVERT(0, 0), False, id="unrolled"),
+    ],
+)
+def test_unrolled_batch_leaves_signer_cold(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    terminator_exit: Bytecode,
+    signer_warm: bool,
+    gas_delta: int,
+    call_succeeds: bool,
+) -> None:
+    """
+    Test that a signer recovered in a frame of an atomic batch is warm for a
+    later frame when the batch commits and cold when it is unrolled, while
+    the read stays in the block access list either way.
+    """
+    sender = pre.fund_eoa()
+    signer = pre.fund_eoa()
+
+    recoverer = pre.deploy_contract(
+        Op.CALLDATACOPY(0, 0, INPUT_SIZE) + Op.POP(recover()) + Op.STOP
+    )
+    terminator = pre.deploy_contract(terminator_exit)
+
+    storage = Storage()
+    probe = pre.deploy_contract(
+        Op.CALLDATACOPY(0, 0, INPUT_SIZE)
+        + Op.MSTORE(OUTPUT_OFFSET, SENTINEL)
+        + Op.SSTORE(
+            storage.store_next(int(call_succeeds), "success"),
+            recover(
+                gas=fork.ecrecover_gas(
+                    recovered=True, address_warm=signer_warm
+                )
+                + gas_delta
+            ),
+        )
+        + Op.SSTORE(
+            storage.store_next(
+                signer if call_succeeds else SENTINEL, "output"
+            ),
+            Op.MLOAD(OUTPUT_OFFSET),
+        ),
+        storage=storage.canary(),
+    )
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.proof(sender),
+            Frame.verify(),
+            Frame.default(
+                flags=Spec8141.ATOMIC_BATCH_FLAG,
+                target=recoverer,
+                data=signed_input(signer),
+            ),
+            Frame.default(target=terminator),
+            Frame.default(target=probe, data=signed_input(signer)),
+        ],
+    )
+
+    state_test(
+        pre=pre,
+        post={probe: Account(storage=storage)},
+        tx=tx,
+        expected_block_access_list=BlockAccessListExpectation(
+            account_expectations={signer: BalAccountExpectation.empty()}
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "gas_limit_delta,frame_succeeds",
+    [
+        pytest.param(0, True, id="exact"),
+        pytest.param(-1, False, id="minus-one"),
+    ],
+)
+@pytest.mark.parametrize(
+    "build_frame",
+    [
+        pytest.param(Frame.default, id="default-frame"),
+        pytest.param(Frame.sender, id="sender-frame"),
+    ],
+)
+def test_frame_targets_ecrecover(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    build_frame: Callable[..., Frame],
+    gas_limit_delta: int,
+    frame_succeeds: bool,
+) -> None:
+    """
+    Test that a frame whose target is ecrecover pays the recovery of a cold
+    signer on top of its entry, warming and reading the signer, and that
+    with one gas less it halts before either.
+    """
+    sender = pre.fund_eoa()
+    signer = pre.fund_eoa()
+
+    # A later frame sees the signer warm only if the recovery was paid:
+    # one gas less than the cold price recovers a warm signer only. The
+    # witness slot starts and stays non-zero, so the probe's frame writes
+    # no new state whichever way the call goes.
+    probe = pre.deploy_contract(
+        Op.CALLDATACOPY(0, 0, INPUT_SIZE)
+        + Op.SSTORE(
+            0,
+            Op.ADD(
+                1,
+                recover(
+                    gas=fork.ecrecover_gas(recovered=True, address_warm=False)
+                    - 1
+                ),
+            ),
+        ),
+        storage={0: SENTINEL},
+    )
+    probe_storage = {0: 2 if frame_succeeds else 1}
+
+    tx = Transaction(
+        sender=sender,
+        frames=[
+            Frame.proof(sender),
+            Frame.verify(),
+            build_frame(
+                target=Spec.ECRECOVER,
+                data=signed_input(signer),
+                # The precompiles seed the warm set.
+                warm=True,
+                execution_gas=fork.ecrecover_gas(
+                    recovered=True, address_warm=False
+                ),
+                gas_limit_delta=gas_limit_delta,
+                outcome=(
+                    FrameOutcome.SUCCESS
+                    if frame_succeeds
+                    else FrameOutcome.HALT
+                ),
+            ),
+            # Only the frame at ecrecover has its gas pinned.
+            Frame.default(
+                target=probe, data=signed_input(signer), pin_gas=False
+            ),
+        ],
+    ).resolve_frames(fork)
+
+    state_test(
+        pre=pre,
+        post={probe: Account(storage=probe_storage)},
+        tx=tx,
+        expected_block_access_list=BlockAccessListExpectation(
+            account_expectations={
+                signer: (
+                    BalAccountExpectation.empty() if frame_succeeds else None
+                )
+            }
+        ),
+    )
 
 
 @pytest.mark.parametrize(
@@ -376,9 +564,17 @@ def test_verify_frame_recovery_gas(
         ),
     )
 
-    # Only an approved transaction increments the sender's nonce.
+    # Only an approved transaction increments the sender's nonce, and
+    # only an included one has a block access list.
     state_test(
         pre=pre,
         post={sender: Account(nonce=2 if approves else 1)},
         tx=tx,
+        expected_block_access_list=(
+            BlockAccessListExpectation(
+                account_expectations={owner: BalAccountExpectation.empty()}
+            )
+            if approves
+            else None
+        ),
     )

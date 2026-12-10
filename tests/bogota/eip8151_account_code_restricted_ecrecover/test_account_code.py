@@ -253,6 +253,15 @@ def test_delegation_target_stays_cold(
             bytes.fromhex("ef0101") + b"\x11" * MARKER_PAYLOAD,
             id="ef0101-23-bytes",
         ),
+        # Guards a predicate that skips the marker's second byte.
+        pytest.param(
+            bytes.fromhex("ef0000") + b"\x11" * MARKER_PAYLOAD,
+            id="ef0000-23-bytes",
+        ),
+        pytest.param(
+            bytes.fromhex("ef0200") + b"\x11" * MARKER_PAYLOAD,
+            id="ef0200-23-bytes",
+        ),
         # An EIP-7851 designation is 23 bytes too, so a predicate that
         # takes these for one has no length check of its own.
         pytest.param(

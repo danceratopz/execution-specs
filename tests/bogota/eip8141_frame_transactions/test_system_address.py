@@ -21,6 +21,8 @@ from execution_testing import (
     Block,
     BlockAccessListExpectation,
     BlockchainTestFiller,
+    Bytes,
+    Conditional,
     Environment,
     FeeSystemContractRequest,
     Fork,
@@ -30,6 +32,7 @@ from execution_testing import (
     Op,
     Requests,
     StateTestFiller,
+    Storage,
     Transaction,
     TransactionException,
 )
@@ -381,5 +384,102 @@ def test_system_address_frame_target(
         },
         expected_block_access_list=BlockAccessListExpectation(
             account_expectations={SYSTEM_ADDRESS: bal_expectation}
+        ),
+    )
+
+
+TRANSFERRED_VALUE = 1
+"""Wei the system address, or the sender standing in for it, sends."""
+
+
+@pytest.mark.parametrize("route", ["sender_frame", "nested_call"])
+@pytest.mark.parametrize(
+    "from_system_address",
+    [
+        pytest.param(
+            True, id="system_address", marks=pytest.mark.pre_alloc_mutable
+        ),
+        pytest.param(False, id="other_address"),
+    ],
+)
+def test_system_address_sender_transfers_value(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    route: str,
+    from_system_address: bool,
+) -> None:
+    """
+    Send value from the system address as the sender of a frame
+    transaction, with a `SENDER` frame and with a call from its code:
+    outside a system call the system address is an ordinary caller, so
+    the value arrives and its transfer is logged. Any other sender
+    behaves the same.
+    """
+    recipient = pre.fund_eoa(amount=1)
+    storage = Storage()
+    # Called with data, the code sends the value to the recipient; called
+    # without, it approves.
+    sender_code = Conditional(
+        condition=Op.ISZERO(Op.CALLDATASIZE),
+        if_true=APPROVE_ALL,
+        if_false=Op.SSTORE(
+            storage.store_next(1, "call result"),
+            Op.CALL(gas=100_000, address=recipient, value=TRANSFERRED_VALUE),
+        )
+        + Op.STOP,
+    )
+    sender = pre.deploy_contract(
+        address=SYSTEM_ADDRESS if from_system_address else None,
+        code=sender_code,
+        balance=FUNDS,
+    )
+
+    transfer = transfer_log(sender, recipient, TRANSFERRED_VALUE)
+    if route == "sender_frame":
+        body = Frame.sender(
+            target=recipient,
+            value=TRANSFERRED_VALUE,
+            logs=[transfer],
+        )
+        sender_post = Account(nonce=2)
+    elif route == "nested_call":
+        body = Frame.sender(
+            data=Bytes(b"\x01"),
+            gas_limit=SYSTEM_CONTRACT_FRAME_GAS,
+            logs=[transfer],
+            pin_gas=False,
+            # The call result's write to a new slot.
+            state_gas_used=Op.SSTORE(0, 1).state_cost(fork),
+        )
+        sender_post = Account(nonce=2, storage=storage)
+    else:
+        raise ValueError(f"unknown route: {route}")
+
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        frames=[Frame.verify(pin_gas=False), body],
+    ).resolve_frames(fork, pin_total_gas=False)
+
+    received_balance = 1 + TRANSFERRED_VALUE
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={
+            sender: sender_post,
+            recipient: Account(balance=received_balance),
+        },
+        expected_block_access_list=BlockAccessListExpectation(
+            account_expectations={
+                recipient: BalAccountExpectation(
+                    balance_changes=[
+                        BalBalanceChange(
+                            block_access_index=1,
+                            post_balance=received_balance,
+                        )
+                    ],
+                ),
+            }
         ),
     )

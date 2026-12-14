@@ -27,10 +27,12 @@ from execution_testing import (
     Fork,
     Frame,
     Op,
+    RecipientType,
     StateTestFiller,
     Storage,
     Transaction,
     TransactionException,
+    TransactionReceipt,
 )
 
 from .helpers import APPROVE_ALL, BASE_FEE, PRIORITY_FEE
@@ -362,6 +364,166 @@ def test_target_ignores_delegation_at_verifier(
             account_expectations={delegate: None}
         ),
     )
+
+
+DELEGATE_CODE = (
+    Op.SSTORE(0, 1) + Op.MSTORE(0, 0x42, new_memory_size=32) + Op.RETURN(0, 32)
+)
+"""
+Code at a delegate: a write to the executing account, and a word of
+output.
+"""
+
+DELEGATE_OUTPUT = 0x42
+"""The word `DELEGATE_CODE` returns."""
+
+DELEGATION_ENTRIES = [
+    "default_frame",
+    "sender_frame",
+    "call",
+    "staticcall",
+    "transaction",
+]
+"""The ways a test enters an account that delegates."""
+
+
+def enter_delegating_account(
+    pre: Alloc, fork: Fork, authority: Address, entry: str, runs_code: bool
+) -> tuple[Transaction, dict[Address, Account]]:
+    """
+    Return a transaction entering `authority`, an account delegating to
+    an address holding `DELEGATE_CODE`, by `entry`, and the post state
+    expected when the delegate's code runs, per `runs_code`, or not.
+
+    The frame and transaction receipts pin the gas, which differs by the
+    code's execution and its write's state gas.
+    """
+    sender = pre.fund_eoa()
+    code = DELEGATE_CODE if runs_code else None
+    post: dict[Address, Account] = {sender: Account(nonce=1)}
+    tx: Transaction
+    if entry in ("default_frame", "sender_frame"):
+        builder = Frame.default if entry == "default_frame" else Frame.sender
+        tx = Transaction(
+            sender=sender,
+            frames=[
+                Frame.verify(),
+                builder(
+                    target=authority,
+                    delegated=True,
+                    code=code,
+                    state_gas_limit=DELEGATE_CODE.state_cost(fork),
+                ),
+            ],
+        ).resolve_frames(fork)
+        writes = runs_code
+    elif entry in ("call", "staticcall"):
+        storage = Storage()
+        if entry == "call":
+            call = Op.CALL(gas=100_000, address=authority, ret_size=32)
+            # (call result, return data size, returned word)
+            expected = (1, 32, DELEGATE_OUTPUT) if runs_code else (1, 0, 0)
+        else:
+            call = Op.STATICCALL(gas=100_000, address=authority, ret_size=32)
+            # The code's write halts it in the static context.
+            expected = (0, 0, 0) if runs_code else (1, 0, 0)
+        result, return_data_size, word = expected
+        caller_code = (
+            Op.SSTORE(storage.store_next(result, "call result"), call)
+            + Op.SSTORE(
+                storage.store_next(return_data_size, "return data size"),
+                Op.RETURNDATASIZE,
+            )
+            + Op.SSTORE(storage.store_next(word, "returned word"), Op.MLOAD(0))
+        )
+        caller = pre.deploy_contract(
+            code=caller_code, storage=storage.canary()
+        )
+        post[caller] = Account(storage=storage)
+        tx = Transaction(
+            sender=sender,
+            frames=[
+                Frame.verify(),
+                Frame.default(
+                    target=caller,
+                    gas_limit=1_000_000,
+                    state_gas_limit=1_000_000,
+                ),
+            ],
+        )
+        writes = runs_code and entry == "call"
+    elif entry == "transaction":
+        top_frame_gas = fork.transaction_top_frame_execution_gas(
+            recipient_type=RecipientType.DELEGATION_7702
+        ) + fork.transaction_top_frame_state_gas(
+            recipient_type=RecipientType.DELEGATION_7702
+        )
+        gas_used = (
+            fork.transaction_intrinsic_cost_calculator()(
+                recipient_type=RecipientType.DELEGATION_7702,
+                return_cost_deducted_prior_execution=True,
+            )
+            + top_frame_gas
+            + (DELEGATE_CODE.gas_cost(fork) if runs_code else 0)
+        )
+        tx = Transaction(
+            sender=sender,
+            to=authority,
+            gas_limit=1_000_000,
+            expected_receipt=TransactionReceipt(cumulative_gas_used=gas_used),
+        )
+        writes = runs_code
+    else:
+        raise ValueError(entry)
+    post[authority] = Account(storage={0: 1} if writes else {})
+    return tx, post
+
+
+@pytest.mark.pre_alloc_mutable
+@pytest.mark.with_all_protocol_verifiers
+@pytest.mark.with_all_delegation_designations
+@pytest.mark.parametrize("entry", DELEGATION_ENTRIES)
+def test_delegation_to_verifier_ignores_code_at_verifier(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    protocol_verifier: Address,
+    entry: str,
+) -> None:
+    """
+    Enter an account whose designation names a protocol verifier whose
+    address holds code, as a frame target, by a call and as a
+    transaction's recipient: the designation resolves to empty code, as
+    it does for a verifier without code, so the code never runs in the
+    delegating account.
+    """
+    pre.deploy_contract(address=protocol_verifier, code=DELEGATE_CODE)
+    authority = pre.fund_eoa(amount=1, delegation=protocol_verifier)
+    tx, post = enter_delegating_account(
+        pre, fork, authority, entry, runs_code=False
+    )
+    state_test(pre=pre, tx=tx, post=post)
+
+
+@pytest.mark.pre_alloc_mutable
+@pytest.mark.parametrize("entry", DELEGATION_ENTRIES)
+def test_delegation_runs_code_at_removed_p256_verifier(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    entry: str,
+) -> None:
+    """
+    Enter an account whose designation names the address of the removed
+    P-256 protocol verifier, which holds code: the address is an
+    ordinary account, so the code runs in the delegating account.
+    """
+    pre.deploy_contract(address=Spec.REMOVED_P256_VERIFIER, code=DELEGATE_CODE)
+    authority = pre.fund_eoa(amount=1, delegation=Spec.REMOVED_P256_VERIFIER)
+    tx, post = enter_delegating_account(
+        pre, fork, authority, entry, runs_code=True
+    )
+    state_test(pre=pre, tx=tx, post=post)
 
 
 @pytest.mark.pre_alloc_mutable

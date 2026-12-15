@@ -597,7 +597,9 @@ the nearest-valid counterpart of a rejected case.
 """
 
 
-def covering_max_fee(fork: Fork, sender: EOA, frames: List[Frame]) -> int:
+def covering_max_fee(
+    fork: Fork, sender: EOA | Address, frames: List[Frame]
+) -> int:
     """
     Return the default `max_fee`, raised to the fee the frames' declared
     budgets require, so the fee budget check never adds a second reason
@@ -907,6 +909,160 @@ def test_gas_limit_cap_from_frame_gas_transaction(
         sender=sender,
         nonce=1,
         frames=[Frame.verify(gas_limit=cap - intrinsic + cap_excess)],
+        error=error,
+    )
+
+    transaction_test(pre=pre, tx=tx)
+
+
+BUDGET_LIMIT = 2**64 - 1
+"""Largest total frame gas a transaction may declare."""
+
+
+NO_EXECUTE = pytest.mark.execute(
+    pytest.mark.skip(
+        reason="declared frame budgets near 2**64 require a "
+        "max_fee far beyond what execute mode can fund"
+    )
+)
+
+
+def intrinsic_sum_frames(
+    fork: Fork, frame_count: int, excess: int
+) -> List[Frame]:
+    """
+    Return `frame_count` frames whose execution budgets sum to the
+    largest 64-bit value less the intrinsic cost, plus `excess`.
+
+    State budgets are zero, so the total frame gas is the execution
+    total alone and never passes the largest 64-bit value: only its sum
+    with the intrinsic cost does when `excess` is positive.
+    """
+    intrinsic = fork.frame_transaction_intrinsic_cost_calculator()(
+        frames=frame_count,
+        return_cost_deducted_prior_execution=True,
+    )
+    total = BUDGET_LIMIT - intrinsic + excess
+    share = total // frame_count
+    frames = [
+        Frame.verify(
+            gas_limit=total - share * (frame_count - 1), state_gas_limit=0
+        )
+    ] + [
+        Frame.default(gas_limit=share, state_gas_limit=0)
+        for _ in range(frame_count - 1)
+    ]
+    # The premises of the case: the frames' total fits the encoding
+    # limit, and only the intrinsic cost carries the sum past it.
+    frame_total = sum(int(frame.gas_limit) for frame in frames)
+    assert frame_total <= BUDGET_LIMIT
+    assert frame_total + intrinsic == BUDGET_LIMIT + excess
+    return frames
+
+
+INTRINSIC_SUM_CASES = [
+    pytest.param(
+        2,
+        0,
+        TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM,
+        id="two_frames_sum_at_64_bits",
+        marks=[pytest.mark.exception_test, NO_EXECUTE],
+    ),
+    pytest.param(
+        # The EIP sums without a 64-bit bound, so only the gas cap
+        # rejects the transaction. A client that sums in 64 bits must
+        # reject the overflow itself, and may report it as a format
+        # error; one that wraps sees a sum below the cap.
+        2,
+        1,
+        [
+            TransactionException.TYPE_6_INVALID_FRAME_FORMAT,
+            TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM,
+        ],
+        id="two_frames_sum_above_64_bits",
+        marks=[pytest.mark.exception_test, NO_EXECUTE],
+    ),
+    pytest.param(
+        Spec.MAX_FRAMES,
+        0,
+        TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM,
+        id="max_frames_sum_at_64_bits",
+        marks=[pytest.mark.exception_test, NO_EXECUTE],
+    ),
+    pytest.param(
+        # As above, with every frame's budget far from the 64-bit
+        # limit on its own.
+        Spec.MAX_FRAMES,
+        1,
+        [
+            TransactionException.TYPE_6_INVALID_FRAME_FORMAT,
+            TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM,
+        ],
+        id="max_frames_sum_above_64_bits",
+        marks=[pytest.mark.exception_test, NO_EXECUTE],
+    ),
+]
+"""
+Frame counts and the amount by which the intrinsic cost plus the
+frames' execution budgets passes the largest 64-bit value, with the
+exception the transaction must be rejected with.
+"""
+
+
+@pytest.mark.parametrize("frame_count,excess,error", INTRINSIC_SUM_CASES)
+def test_intrinsic_and_frame_gas_sum(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    frame_count: int,
+    excess: int,
+    error: TransactionException | List[TransactionException],
+) -> None:
+    """
+    Declare execution budgets whose total fits 64 bits but whose sum
+    with the intrinsic cost lands on the largest 64-bit value, or one
+    past it, so the gas cap check sees the sum unwrapped.
+    """
+    sender = pre.deploy_contract(
+        code=Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION_AND_PAYMENT),
+        balance=10**18,
+    )
+    frames = intrinsic_sum_frames(fork, frame_count, excess)
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        frames=frames,
+        max_fee=covering_max_fee(fork, sender, frames),
+        error=error,
+    )
+
+    state_test(pre=pre, tx=tx, post={sender: Account(nonce=1)})
+
+
+@pytest.mark.parametrize("frame_count,excess,error", INTRINSIC_SUM_CASES)
+def test_intrinsic_and_frame_gas_sum_transaction(
+    transaction_test: TransactionTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    frame_count: int,
+    excess: int,
+    error: TransactionException | List[TransactionException],
+) -> None:
+    """
+    Assert the same rule as `test_intrinsic_and_frame_gas_sum` on the
+    transaction itself rather than on a block containing it; see the
+    module docstring for why every static case fills both formats.
+    """
+    sender = pre.deploy_contract(
+        code=Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION_AND_PAYMENT),
+        balance=10**18,
+    )
+    frames = intrinsic_sum_frames(fork, frame_count, excess)
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        frames=frames,
+        max_fee=covering_max_fee(fork, sender, frames),
         error=error,
     )
 

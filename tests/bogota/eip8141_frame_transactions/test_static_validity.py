@@ -24,12 +24,17 @@ Rules that also need block context or pre-state are in
 
 from typing import Any, Callable, Dict, List, Optional, Union
 
+import ethereum_rlp as rlp
 import pytest
 from execution_testing import (
     EOA,
     Account,
     Address,
     Alloc,
+    Block,
+    BlockchainTestFiller,
+    BlockException,
+    Bytes,
     Fork,
     Frame,
     Hash,
@@ -597,7 +602,9 @@ the nearest-valid counterpart of a rejected case.
 """
 
 
-def covering_max_fee(fork: Fork, sender: EOA, frames: List[Frame]) -> int:
+def covering_max_fee(
+    fork: Fork, sender: EOA | Address, frames: List[Frame]
+) -> int:
     """
     Return the default `max_fee`, raised to the fee the frames' declared
     budgets require, so the fee budget check never adds a second reason
@@ -913,6 +920,160 @@ def test_gas_limit_cap_from_frame_gas_transaction(
     transaction_test(pre=pre, tx=tx)
 
 
+BUDGET_LIMIT = 2**64 - 1
+"""Largest total frame gas a transaction may declare."""
+
+
+NO_EXECUTE = pytest.mark.execute(
+    pytest.mark.skip(
+        reason="declared frame budgets near 2**64 require a "
+        "max_fee far beyond what execute mode can fund"
+    )
+)
+
+
+def intrinsic_sum_frames(
+    fork: Fork, frame_count: int, excess: int
+) -> List[Frame]:
+    """
+    Return `frame_count` frames whose execution budgets sum to the
+    largest 64-bit value less the intrinsic cost, plus `excess`.
+
+    State budgets are zero, so the total frame gas is the execution
+    total alone and never passes the largest 64-bit value: only its sum
+    with the intrinsic cost does when `excess` is positive.
+    """
+    intrinsic = fork.frame_transaction_intrinsic_cost_calculator()(
+        frames=frame_count,
+        return_cost_deducted_prior_execution=True,
+    )
+    total = BUDGET_LIMIT - intrinsic + excess
+    share = total // frame_count
+    frames = [
+        Frame.verify(
+            gas_limit=total - share * (frame_count - 1), state_gas_limit=0
+        )
+    ] + [
+        Frame.default(gas_limit=share, state_gas_limit=0)
+        for _ in range(frame_count - 1)
+    ]
+    # The premises of the case: the frames' total fits the encoding
+    # limit, and only the intrinsic cost carries the sum past it.
+    frame_total = sum(int(frame.gas_limit) for frame in frames)
+    assert frame_total <= BUDGET_LIMIT
+    assert frame_total + intrinsic == BUDGET_LIMIT + excess
+    return frames
+
+
+INTRINSIC_SUM_CASES = [
+    pytest.param(
+        2,
+        0,
+        TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM,
+        id="two_frames_sum_at_64_bits",
+        marks=[pytest.mark.exception_test, NO_EXECUTE],
+    ),
+    pytest.param(
+        # The EIP sums without a 64-bit bound, so only the gas cap
+        # rejects the transaction. A client that sums in 64 bits must
+        # reject the overflow itself, and may report it as a format
+        # error; one that wraps sees a sum below the cap.
+        2,
+        1,
+        [
+            TransactionException.TYPE_6_INVALID_FRAME_FORMAT,
+            TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM,
+        ],
+        id="two_frames_sum_above_64_bits",
+        marks=[pytest.mark.exception_test, NO_EXECUTE],
+    ),
+    pytest.param(
+        Spec.MAX_FRAMES,
+        0,
+        TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM,
+        id="max_frames_sum_at_64_bits",
+        marks=[pytest.mark.exception_test, NO_EXECUTE],
+    ),
+    pytest.param(
+        # As above, with every frame's budget far from the 64-bit
+        # limit on its own.
+        Spec.MAX_FRAMES,
+        1,
+        [
+            TransactionException.TYPE_6_INVALID_FRAME_FORMAT,
+            TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM,
+        ],
+        id="max_frames_sum_above_64_bits",
+        marks=[pytest.mark.exception_test, NO_EXECUTE],
+    ),
+]
+"""
+Frame counts and the amount by which the intrinsic cost plus the
+frames' execution budgets passes the largest 64-bit value, with the
+exception the transaction must be rejected with.
+"""
+
+
+@pytest.mark.parametrize("frame_count,excess,error", INTRINSIC_SUM_CASES)
+def test_intrinsic_and_frame_gas_sum(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    frame_count: int,
+    excess: int,
+    error: TransactionException | List[TransactionException],
+) -> None:
+    """
+    Declare execution budgets whose total fits 64 bits but whose sum
+    with the intrinsic cost lands on the largest 64-bit value, or one
+    past it, so the gas cap check sees the sum unwrapped.
+    """
+    sender = pre.deploy_contract(
+        code=Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION_AND_PAYMENT),
+        balance=10**18,
+    )
+    frames = intrinsic_sum_frames(fork, frame_count, excess)
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        frames=frames,
+        max_fee=covering_max_fee(fork, sender, frames),
+        error=error,
+    )
+
+    state_test(pre=pre, tx=tx, post={sender: Account(nonce=1)})
+
+
+@pytest.mark.parametrize("frame_count,excess,error", INTRINSIC_SUM_CASES)
+def test_intrinsic_and_frame_gas_sum_transaction(
+    transaction_test: TransactionTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    frame_count: int,
+    excess: int,
+    error: TransactionException | List[TransactionException],
+) -> None:
+    """
+    Assert the same rule as `test_intrinsic_and_frame_gas_sum` on the
+    transaction itself rather than on a block containing it; see the
+    module docstring for why every static case fills both formats.
+    """
+    sender = pre.deploy_contract(
+        code=Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION_AND_PAYMENT),
+        balance=10**18,
+    )
+    frames = intrinsic_sum_frames(fork, frame_count, excess)
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        frames=frames,
+        max_fee=covering_max_fee(fork, sender, frames),
+        error=error,
+    )
+
+    transaction_test(pre=pre, tx=tx)
+
+
 def test_gas_limit_cap_exempts_state_gas(
     state_test: StateTestFiller,
     pre: Alloc,
@@ -1082,4 +1243,104 @@ def test_gas_limit_cap_from_calldata_floor_transaction(
         error=error,
     )
 
+    transaction_test(pre=pre, tx=tx)
+
+
+MALFORMED_NONCE_KEYS_CASES = [
+    pytest.param(
+        # The field must be a list, even an empty one.
+        b"\x80",
+        id="byte_string",
+    ),
+    pytest.param(
+        # A one-byte list whose only item, a string header, declares
+        # two bytes: more than the list holds.
+        b"\xc1\x82",
+        id="truncated_key",
+    ),
+]
+"""
+Encodings of the `nonce_keys` field that do not decode as a list of
+256-bit keys.
+"""
+
+
+def malformed_nonce_keys_tx(pre: Alloc, encoded_keys: bytes) -> Transaction:
+    """
+    Return a minimal frame transaction whose serialization carries
+    `encoded_keys` in place of the encoded `nonce_keys` field, with
+    every other field kept as encoded.
+    """
+    sender = pre.deploy_contract(
+        code=Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION_AND_PAYMENT),
+        balance=10**18,
+    )
+    # The transition tool runs the transaction as fields, not bytes, so
+    # it is built with a non-empty key list: the reference
+    # implementation then rejects the same field at fill time.
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        nonce_keys=[1],
+        frames=[Frame.verify()],
+        error=TransactionException.TYPE_6_INVALID_FRAME_FORMAT,
+    )
+    encoded = bytes(tx.rlp())
+    type_byte, fields = encoded[:1], rlp.decode(encoded[1:])
+    assert isinstance(fields, list)
+    assert fields[1] == [b"\x01"], "nonce_keys is not the second field"
+    items = [rlp.encode(field) for field in fields]
+    items[1] = encoded_keys
+    payload = b"".join(items)
+    if len(payload) < 56:
+        header = bytes([0xC0 + len(payload)])
+    else:
+        size = len(payload).to_bytes((len(payload).bit_length() + 7) // 8)
+        header = bytes([0xF7 + len(size)]) + size
+    tx.rlp_override = Bytes(type_byte + header + payload)
+    return tx
+
+
+@pytest.mark.exception_test
+@pytest.mark.parametrize("encoded_keys", MALFORMED_NONCE_KEYS_CASES)
+def test_malformed_nonce_keys(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    encoded_keys: bytes,
+) -> None:
+    """
+    Include a frame transaction whose `nonce_keys` field does not decode
+    as a list, so the block body holding it never decodes.
+    """
+    tx = malformed_nonce_keys_tx(pre, encoded_keys)
+    blockchain_test(
+        pre=pre,
+        post={tx.sender: Account(nonce=1)},
+        blocks=[
+            Block(
+                txs=[tx],
+                # A client fails to decode the block body; the
+                # reference implementation, given the transaction as
+                # fields, rejects its non-empty key list.
+                exception=[
+                    BlockException.RLP_STRUCTURES_ENCODING,
+                    TransactionException.TYPE_6_INVALID_FRAME_FORMAT,
+                ],
+            )
+        ],
+    )
+
+
+@pytest.mark.exception_test
+@pytest.mark.parametrize("encoded_keys", MALFORMED_NONCE_KEYS_CASES)
+def test_malformed_nonce_keys_transaction(
+    transaction_test: TransactionTestFiller,
+    pre: Alloc,
+    encoded_keys: bytes,
+) -> None:
+    """
+    Assert the same decoding rule as `test_malformed_nonce_keys` on the
+    transaction itself rather than on a block containing it.
+    """
+    tx = malformed_nonce_keys_tx(pre, encoded_keys)
     transaction_test(pre=pre, tx=tx)

@@ -24,12 +24,17 @@ Rules that also need block context or pre-state are in
 
 from typing import Any, Callable, Dict, List, Optional, Union
 
+import ethereum_rlp as rlp
 import pytest
 from execution_testing import (
     EOA,
     Account,
     Address,
     Alloc,
+    Block,
+    BlockchainTestFiller,
+    BlockException,
+    Bytes,
     Fork,
     Frame,
     Hash,
@@ -1238,4 +1243,104 @@ def test_gas_limit_cap_from_calldata_floor_transaction(
         error=error,
     )
 
+    transaction_test(pre=pre, tx=tx)
+
+
+MALFORMED_NONCE_KEYS_CASES = [
+    pytest.param(
+        # The field must be a list, even an empty one.
+        b"\x80",
+        id="byte_string",
+    ),
+    pytest.param(
+        # A one-byte list whose only item, a string header, declares
+        # two bytes: more than the list holds.
+        b"\xc1\x82",
+        id="truncated_key",
+    ),
+]
+"""
+Encodings of the `nonce_keys` field that do not decode as a list of
+256-bit keys.
+"""
+
+
+def malformed_nonce_keys_tx(pre: Alloc, encoded_keys: bytes) -> Transaction:
+    """
+    Return a minimal frame transaction whose serialization carries
+    `encoded_keys` in place of the encoded `nonce_keys` field, with
+    every other field kept as encoded.
+    """
+    sender = pre.deploy_contract(
+        code=Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION_AND_PAYMENT),
+        balance=10**18,
+    )
+    # The transition tool runs the transaction as fields, not bytes, so
+    # it is built with a non-empty key list: the reference
+    # implementation then rejects the same field at fill time.
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        nonce_keys=[1],
+        frames=[Frame.verify()],
+        error=TransactionException.TYPE_6_INVALID_FRAME_FORMAT,
+    )
+    encoded = bytes(tx.rlp())
+    type_byte, fields = encoded[:1], rlp.decode(encoded[1:])
+    assert isinstance(fields, list)
+    assert fields[1] == [b"\x01"], "nonce_keys is not the second field"
+    items = [rlp.encode(field) for field in fields]
+    items[1] = encoded_keys
+    payload = b"".join(items)
+    if len(payload) < 56:
+        header = bytes([0xC0 + len(payload)])
+    else:
+        size = len(payload).to_bytes((len(payload).bit_length() + 7) // 8)
+        header = bytes([0xF7 + len(size)]) + size
+    tx.rlp_override = Bytes(type_byte + header + payload)
+    return tx
+
+
+@pytest.mark.exception_test
+@pytest.mark.parametrize("encoded_keys", MALFORMED_NONCE_KEYS_CASES)
+def test_malformed_nonce_keys(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    encoded_keys: bytes,
+) -> None:
+    """
+    Include a frame transaction whose `nonce_keys` field does not decode
+    as a list, so the block body holding it never decodes.
+    """
+    tx = malformed_nonce_keys_tx(pre, encoded_keys)
+    blockchain_test(
+        pre=pre,
+        post={tx.sender: Account(nonce=1)},
+        blocks=[
+            Block(
+                txs=[tx],
+                # A client fails to decode the block body; the
+                # reference implementation, given the transaction as
+                # fields, rejects its non-empty key list.
+                exception=[
+                    BlockException.RLP_STRUCTURES_ENCODING,
+                    TransactionException.TYPE_6_INVALID_FRAME_FORMAT,
+                ],
+            )
+        ],
+    )
+
+
+@pytest.mark.exception_test
+@pytest.mark.parametrize("encoded_keys", MALFORMED_NONCE_KEYS_CASES)
+def test_malformed_nonce_keys_transaction(
+    transaction_test: TransactionTestFiller,
+    pre: Alloc,
+    encoded_keys: bytes,
+) -> None:
+    """
+    Assert the same decoding rule as `test_malformed_nonce_keys` on the
+    transaction itself rather than on a block containing it.
+    """
+    tx = malformed_nonce_keys_tx(pre, encoded_keys)
     transaction_test(pre=pre, tx=tx)

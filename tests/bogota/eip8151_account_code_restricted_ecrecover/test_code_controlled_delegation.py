@@ -8,24 +8,35 @@ moves to an ECDSA-disabled delegation, under
 changes when the top-level frame ends. ecrecover reads the account's code,
 so it returns the signer until that write and withholds it afterwards,
 unless the account vouches for the signature from its delegate code.
+
+An account without code gets the same indicator from the set-delegate
+operation of the EIP-8141 default code, written when its frame ends.
 """
 
 import pytest
 from execution_testing import (
+    EOA,
     Account,
     Address,
     Alloc,
+    Block,
+    BlockchainTestFiller,
     Bytecode,
     DelegationDesignation,
     Fork,
     Frame,
+    FrameFlag,
+    FrameReceipt,
+    FrameStatus,
     Hash,
     Op,
     StateTestFiller,
     Storage,
     Transaction,
+    TransactionReceipt,
 )
 
+from ..eip8141_frame_transactions.spec import Spec as FrameSpec
 from .helpers import (
     INPUT_SIZE,
     SENTINEL,
@@ -62,6 +73,60 @@ def run_instruction(account: Address, new_delegate: Address) -> Bytecode:
     return Op.MSTORE(DELEGATE_OFFSET, new_delegate) + Op.CALL(
         address=account, args_offset=DELEGATE_OFFSET, args_size=32
     )
+
+
+def default_code_frames(
+    fork: Fork, delegate: Address, ending: str
+) -> tuple[list[Frame], list[FrameStatus]]:
+    """
+    Return `SENDER` frames whose first runs the set-delegate operation of
+    the default code for `delegate`, and how each ends: the write stays
+    when `ending` is `written`. When it is `unrolled`, a second frame of
+    the same atomic batch runs `delegate`, which must revert, as the
+    sender, and so undoes the write.
+    """
+    if ending not in ("written", "unrolled"):
+        raise ValueError(f"unknown case: {ending}")
+    unrolled = ending == "unrolled"
+    operation = Frame.sender(
+        data=FrameSpec.SET_DELEGATE_SELECTOR + delegate,
+        flags=FrameFlag.ATOMIC_BATCH if unrolled else FrameFlag(0),
+        # The operation pays for the indicator it writes.
+        state_gas_limit=fork.gas_costs().AUTH_BASE,
+    )
+    if unrolled:
+        # Without the indicator this frame would succeed, as a call to
+        # an account without code does. An unrolled frame keeps the
+        # status it ended with.
+        return [operation, Frame.sender()], [
+            FrameStatus.SUCCESS,
+            FrameStatus.FAILURE,
+        ]
+    return [operation], [FrameStatus.SUCCESS]
+
+
+def probe(
+    pre: Alloc, output: int | Address, *, label: str
+) -> tuple[Address, Account]:
+    """
+    Return a contract that recovers the input in its call data and stores
+    the outcome, and its post-state when ecrecover returns `output`.
+    """
+    storage = Storage()
+    contract = pre.deploy_contract(
+        LOAD_INPUT + store_recovery(storage, output, label=label),
+        storage=storage.canary(),
+    )
+    return contract, Account(storage=storage)
+
+
+def account_after(signer: EOA, delegate: Address, ending: str) -> Account:
+    """Return the signer's post-state: the indicator only if written."""
+    if ending == "written":
+        return Account(
+            code=DelegationDesignation.ECDSA_DISABLED.designate(delegate)
+        )
+    return Account(code=b"")
 
 
 def test_signer_returned_until_the_indicator_is_written(
@@ -182,6 +247,7 @@ def test_signer_withheld_from_the_next_frame(
             ),
         ),
         "earlier_frame",
+        "default_code_frame",
     ],
 )
 def test_disabled_account_vouches_from_delegate_code(
@@ -194,7 +260,8 @@ def test_disabled_account_vouches_from_delegate_code(
     Test that ecrecover withholds an ECDSA-disabled account until its
     delegate code, running as the account, vouches for the signature,
     whether the account starts out disabled or an earlier frame of the
-    transaction disables it.
+    transaction disables it, with `SETSELFDELEGATE` or, for an account
+    without code, with the default code's set-delegate operation.
     """
     vouch_delegate = pre.deploy_contract(VOUCH_CODE)
     if disabled_in == "pre_state":
@@ -207,6 +274,8 @@ def test_disabled_account_vouches_from_delegate_code(
             delegation=pre.deploy_contract(SET_DELEGATE),
             delegation_designation=DelegationDesignation.ECDSA_ENABLED,
         )
+    elif disabled_in == "default_code_frame":
+        signer = pre.fund_eoa()
     else:
         raise ValueError(f"unknown case: {disabled_in}")
     slot = vouch_slot(signed_input(signer))
@@ -222,7 +291,21 @@ def test_disabled_account_vouches_from_delegate_code(
     )
     caller = pre.deploy_contract(code, storage=storage.canary())
 
-    sender = pre.fund_eoa()
+    disabling: list[Frame]
+    if disabled_in == "default_code_frame":
+        # The account sends the transaction, and its default code writes
+        # the indicator that the next frame meets.
+        sender = signer
+        disabling, _ = default_code_frames(fork, vouch_delegate, "written")
+    else:
+        sender = pre.fund_eoa()
+        # The account runs the instruction, and the end of this frame
+        # writes the indicator that the next frame meets.
+        disabling = [
+            Frame.default(
+                target=signer, data=Hash(vouch_delegate, left_padding=True)
+            )
+        ]
     if disabled_in == "pre_state":
         tx = Transaction(to=caller, data=signed_input(signer), sender=sender)
     else:
@@ -231,12 +314,7 @@ def test_disabled_account_vouches_from_delegate_code(
             frames=[
                 Frame.proof(sender),
                 Frame.verify(),
-                # The account runs the instruction, and the end of this
-                # frame writes the indicator that the next frame meets.
-                Frame.default(
-                    target=signer,
-                    data=Hash(vouch_delegate, left_padding=True),
-                ),
+                *disabling,
                 # The witnesses are more new slots than a frame's default
                 # state gas pays for.
                 Frame.default(
@@ -258,4 +336,104 @@ def test_disabled_account_vouches_from_delegate_code(
             ),
         },
         tx=tx,
+    )
+
+
+@pytest.mark.parametrize("ending", ["written", "unrolled"])
+def test_signer_withheld_after_the_default_code_operation(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    ending: str,
+) -> None:
+    """
+    Test that ecrecover returns an account without code in the frame
+    before the default code's set-delegate operation and withholds it in
+    the frame after the operation wrote the ECDSA-disabled indicator, and
+    that it returns the account again once a failed atomic batch has
+    undone the write.
+    """
+    signer = pre.fund_eoa()
+    delegate = pre.deploy_contract(Op.REVERT(0, 0))
+    frames, statuses = default_code_frames(fork, delegate, ending)
+    earlier_probe, earlier = probe(pre, signer, label="before_operation")
+    later_probe, later = probe(
+        pre,
+        SENTINEL if ending == "written" else signer,
+        label="after_operation",
+    )
+    success = FrameStatus.SUCCESS
+
+    tx = Transaction(
+        sender=signer,
+        frames=[
+            Frame.proof(signer),
+            Frame.verify(),
+            Frame.default(target=earlier_probe, data=signed_input(signer)),
+            *frames,
+            Frame.default(target=later_probe, data=signed_input(signer)),
+        ],
+        expected_receipt=TransactionReceipt(
+            frame_receipts=[
+                FrameReceipt(status=status)
+                for status in [success, success, success, *statuses, success]
+            ]
+        ),
+    )
+
+    state_test(
+        pre=pre,
+        post={
+            earlier_probe: earlier,
+            later_probe: later,
+            signer: account_after(signer, delegate, ending),
+        },
+        tx=tx,
+    )
+
+
+@pytest.mark.parametrize("ending", ["written", "unrolled"])
+def test_signer_withheld_from_the_next_transaction_after_the_default_code(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    ending: str,
+) -> None:
+    """
+    Test that, in the next transaction of the block, ecrecover withholds
+    an account to which the default code's set-delegate operation gave an
+    ECDSA-disabled delegation, and returns an account whose operation a
+    failed atomic batch undid.
+    """
+    signer = pre.fund_eoa()
+    delegate = pre.deploy_contract(Op.REVERT(0, 0))
+    frames, statuses = default_code_frames(fork, delegate, ending)
+    later_probe, later = probe(
+        pre,
+        SENTINEL if ending == "written" else signer,
+        label="next_transaction",
+    )
+    success = FrameStatus.SUCCESS
+
+    disabling = Transaction(
+        sender=signer,
+        frames=[Frame.proof(signer), Frame.verify(), *frames],
+        expected_receipt=TransactionReceipt(
+            frame_receipts=[
+                FrameReceipt(status=status)
+                for status in [success, success, *statuses]
+            ]
+        ),
+    )
+    recovering = Transaction(
+        to=later_probe, data=signed_input(signer), sender=pre.fund_eoa()
+    )
+
+    blockchain_test(
+        pre=pre,
+        blocks=[Block(txs=[disabling, recovering])],
+        post={
+            later_probe: later,
+            signer: account_after(signer, delegate, ending),
+        },
     )

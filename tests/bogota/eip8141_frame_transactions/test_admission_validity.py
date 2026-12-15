@@ -29,6 +29,7 @@ from execution_testing import (
     TransactionException,
 )
 
+from .helpers import fee_budget, floor_binding_padding
 from .spec import Spec, ref_spec_8141
 
 REFERENCE_SPEC_GIT_PATH = ref_spec_8141.git_path
@@ -261,3 +262,150 @@ def test_block_capacity_reservations(
         post={sender: Account(nonce=1 if excess else 2)},
         genesis_environment=Environment(gas_limit=block_gas_limit),
     )
+
+
+BUDGET_LIMIT = 2**64 - 1
+"""Largest total frame gas a transaction may declare."""
+
+
+def max_gas_frames(
+    fork: Fork, anchor: str, frame_count: int, excess: Optional[int]
+) -> List[Frame]:
+    """
+    Return frames whose `max_gas` anchor named by `anchor` lands on the
+    largest 64-bit value plus `excess`, or for the `floor` anchor just
+    past it, with a total frame gas that still fits 64 bits.
+
+    A `VERIFY` frame holds the execution budget; the state budget is
+    spread over the other frames. For the `floor` anchor, the last frame
+    carries the fewest zero bytes of data that lift the calldata floor
+    above the intrinsic cost plus the execution budget, so the floor
+    plus the state budget passes the standard gas limit, which sits at
+    the largest 64-bit value.
+    """
+    intrinsic_cost = fork.frame_transaction_intrinsic_cost_calculator()
+    floor_cost = fork.frame_transaction_data_floor_cost_calculator()
+
+    def build(state_total: int, data_length: int) -> List[Frame]:
+        share = state_total // (frame_count - 1)
+        state_budgets = [share] * (frame_count - 2) + [
+            state_total - share * (frame_count - 2)
+        ]
+        frames = [
+            Frame.verify(gas_limit=CAPACITY_EXECUTION_GAS, state_gas_limit=0)
+        ] + [
+            Frame.default(gas_limit=0, state_gas_limit=s)
+            for s in state_budgets
+        ]
+        frames[-1] = frames[-1].copy(data=bytes(data_length))
+        return frames
+
+    def standard_fixed(data_length: int) -> int:
+        # The intrinsic cost does not depend on the budgets.
+        return (
+            intrinsic_cost(
+                frames=build(frame_count - 1, data_length),
+                return_cost_deducted_prior_execution=True,
+            )
+            + CAPACITY_EXECUTION_GAS
+        )
+
+    if anchor == "standard":
+        assert excess is not None
+        data_length = 0
+        state_total = BUDGET_LIMIT - standard_fixed(0) + excess
+    elif anchor == "floor":
+        # The floor prices the encoded budgets, so it is measured on
+        # frames holding budgets of the final encoded length.
+        def floor_binds(length: int) -> bool:
+            probe = build(2**63, length)
+            return floor_cost(frames=probe) > standard_fixed(length)
+
+        data_length = floor_binding_padding(floor_binds)
+        state_total = BUDGET_LIMIT - standard_fixed(data_length)
+    else:
+        raise ValueError(f"unknown anchor: {anchor}")
+
+    frames = build(state_total, data_length)
+    # The premises of the case: the frames' total gas and the execution
+    # dimension pass the static checks, and the anchor under test is
+    # the one that lands on the 64-bit limit plus `excess`.
+    standard = standard_fixed(data_length) + state_total
+    floor = floor_cost(frames=frames) + state_total
+    assert sum(int(f.gas_limit) + int(f.state_gas_limit) for f in frames) <= (
+        BUDGET_LIMIT
+    )
+    if anchor == "standard":
+        assert excess is not None
+        assert standard == BUDGET_LIMIT + excess
+        assert floor <= standard
+    else:
+        assert standard == BUDGET_LIMIT
+        assert floor > BUDGET_LIMIT
+    return frames
+
+
+@pytest.mark.exception_test
+@pytest.mark.execute(
+    pytest.mark.skip(
+        reason="declared frame budgets near 2**64 require a "
+        "max_fee far beyond what execute mode can fund"
+    )
+)
+@pytest.mark.parametrize(
+    "anchor,frame_count,excess",
+    [
+        pytest.param("standard", 2, 0, id="standard_at_64_bits"),
+        pytest.param("standard", 2, 1, id="standard_above_64_bits"),
+        pytest.param(
+            # The same state budget spread over the most frames, each
+            # far from the 64-bit limit on its own.
+            "standard",
+            Spec.MAX_FRAMES,
+            1,
+            id="standard_above_64_bits_max_frames",
+        ),
+        pytest.param(
+            # The standard gas limit sits at the 64-bit limit; only the
+            # floor, which moves in whole bytes, passes it.
+            "floor",
+            2,
+            None,
+            id="floor_above_64_bits",
+        ),
+    ],
+)
+def test_max_gas_beyond_64_bits(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    anchor: str,
+    frame_count: int,
+    excess: Optional[int],
+) -> None:
+    """
+    Declare state budgets that put `max_gas` on the largest 64-bit
+    value, or past it, while the total frame gas fits 64 bits.
+
+    The static rules bound only the total frame gas and the execution
+    dimension, so `max_gas` may pass 64 bits. The state budget then
+    exceeds the block's state gas capacity, which rejects the
+    transaction; a client that wraps `max_gas` must not derive a smaller
+    reservation from it.
+    """
+    sender = pre.deploy_contract(
+        code=Op.APPROVE(0, 0, Spec.APPROVE_EXECUTION_AND_PAYMENT),
+        balance=10**18,
+    )
+    frames = max_gas_frames(fork, anchor, frame_count, excess)
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        frames=frames,
+        # The budget covers `max_gas`, so the block capacity check is
+        # the only one the transaction fails.
+        max_fee=fee_budget(fork, sender, frames).required_max_fee,
+        error=TransactionException.GAS_ALLOWANCE_EXCEEDED,
+    )
+
+    state_test(pre=pre, tx=tx, post={sender: Account(nonce=1)})

@@ -19,6 +19,7 @@ from execution_testing import (
     BlockAccessListExpectation,
     BlockchainTestFiller,
     Bytecode,
+    Bytes,
     Conditional,
     DelegationDesignation,
     Fork,
@@ -1340,3 +1341,135 @@ def test_a_failed_operation_charges_the_creation_again(
         ],
     ).resolve_frames(fork, payer=payer, pin_total_gas=False)
     state_test(pre=pre, tx=tx, post={account: delegated_to(delegate)})
+
+
+def code_reads(
+    pre: Alloc, fork: Fork, account: Address, code: bytes
+) -> Tuple[Frame, Address, Account]:
+    """
+    Return a frame at an observer that stores what `EXTCODESIZE`,
+    `EXTCODECOPY` and `EXTCODEHASH` return for `account`, the observer,
+    and its post-state when the three read `code`.
+    """
+    storage = Storage()
+    observer = pre.deploy_contract(
+        code=Op.SSTORE(
+            storage.store_next(len(code), "size"), Op.EXTCODESIZE(account)
+        )
+        + Op.EXTCODECOPY(account, 0, 0, 32)
+        + Op.SSTORE(
+            storage.store_next(Hash(code, right_padding=True), "copy"),
+            Op.MLOAD(0),
+        )
+        + Op.SSTORE(
+            storage.store_next(Bytes(code).keccak256(), "hash"),
+            Op.EXTCODEHASH(account),
+        ),
+        storage=storage.canary(),
+    )
+    # The size and the copy of no code are zero, and clear their canary;
+    # every other value fills a new slot.
+    state_gas = (3 if code else 1) * Op.SSTORE(1, 1).state_cost(fork)
+    frame = next_frame(
+        build=Frame.default,
+        target=observer,
+        state_gas_limit=state_gas,
+        state_gas_used=state_gas,
+    )
+    return frame, observer, Account(storage=storage)
+
+
+@pytest.mark.parametrize("ending", ["written", "unrolled"])
+def test_code_reads_see_the_indicator_from_the_next_frame(
+    state_test: StateTestFiller, pre: Alloc, fork: Fork, ending: str
+) -> None:
+    """
+    Return no code for the account to `EXTCODESIZE`, `EXTCODECOPY` and
+    `EXTCODEHASH` in the frame before the operation and the 23-byte
+    indicator in the frame after it, and no code again in the frame
+    after a batch that unrolled the write.
+    """
+    account = pre.fund_eoa()
+    delegate = pre.deploy_contract(code=Op.REVERT(0, 0))
+    indicator = DelegationDesignation.ECDSA_DISABLED.designate(delegate)
+    before, observer_before, reads_before = code_reads(pre, fork, account, b"")
+    operation: List[Frame]
+    left: bytes
+    if ending == "written":
+        operation = [
+            set_delegate_frame(
+                fork, set_delegate(delegate), flags=FrameFlag(0)
+            )
+        ]
+        left = indicator
+        after_account = delegated_to(delegate)
+    elif ending == "unrolled":
+        # The next frame runs `delegate`, which reverts.
+        operation = [
+            set_delegate_frame(
+                fork,
+                set_delegate(delegate),
+                outcome=FrameOutcome.UNROLLED,
+                state_gas_used=0,
+            ),
+            next_frame(outcome=FrameOutcome.REVERT),
+        ]
+        left = b""
+        after_account = unchanged()
+    else:
+        raise ValueError(ending)
+    after, observer_after, reads_after = code_reads(pre, fork, account, left)
+    state_test(
+        pre=pre,
+        tx=transaction(account, fork, [before, *operation, after]),
+        post={
+            account: after_account,
+            observer_before: reads_before,
+            observer_after: reads_after,
+        },
+    )
+
+
+@pytest.mark.parametrize("batch", ["atomic_batch", "no_atomic_batch"])
+def test_a_second_operation_frame_runs_the_new_delegate(
+    state_test: StateTestFiller, pre: Alloc, fork: Fork, batch: str
+) -> None:
+    """
+    Run the new delegate's code in a second frame that carries the
+    selector and another delegate: the first frame wrote the indicator,
+    so the account has code and the default code no longer runs for it,
+    in the same batch or after it.
+    """
+    if batch == "atomic_batch":
+        flags = FrameFlag.ATOMIC_BATCH
+    elif batch == "no_atomic_batch":
+        flags = FrameFlag(0)
+    else:
+        raise ValueError(batch)
+    account = pre.fund_eoa()
+    other = pre.deploy_contract(code=Op.STOP)
+    data = set_delegate(other)
+    # Stores the size of its input, which shows it ran for the selector.
+    records_its_input = Op.SSTORE(1, Op.CALLDATASIZE) + Op.STOP
+    delegate = pre.deploy_contract(code=records_its_input)
+    frames = [
+        set_delegate_frame(fork, set_delegate(delegate), flags=flags),
+        next_frame(
+            data=data,
+            code=records_its_input,
+            delegated=True,
+            delegation_warm=False,
+            pin_gas=True,
+            state_gas_used=Op.SSTORE(1, 1).state_cost(fork),
+        ),
+    ]
+    state_test(
+        pre=pre,
+        tx=transaction(account, fork, frames),
+        post={
+            account: Account(
+                code=DelegationDesignation.ECDSA_DISABLED.designate(delegate),
+                storage={1: len(data)},
+            ),
+        },
+    )

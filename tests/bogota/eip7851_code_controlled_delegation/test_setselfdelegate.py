@@ -4539,3 +4539,76 @@ def test_a_call_runs_a_near_miss_indicator_as_code(
         tx=tx,
         post={caller: Account(storage=storage)},
     )
+
+
+@pytest.mark.parametrize("second", ["recorded", "discarded"])
+def test_a_later_transaction_runs_the_delegate_two_instructions_left(
+    blockchain_test: BlockchainTestFiller, pre: Alloc, second: str
+) -> None:
+    """
+    Run, in the next transaction of the block, the delegate that two
+    instructions of one transaction left for the account: the second
+    one's, or the first one's when the frame enclosing the second
+    reverted. The block access list holds that delegate's indicator as
+    the transaction's code change and the other delegate not at all.
+    """
+    wallet = pre.deploy_contract(code=WALLET)
+    # Each delegate marks slot 2 of the account that runs it.
+    first = pre.deploy_contract(code=Op.SSTORE(2, 1))
+    last = pre.deploy_contract(code=Op.SSTORE(2, 2))
+    account = pre.fund_eoa(delegation=wallet)
+    relayer = pre.fund_eoa()
+    second_target: Address
+    if second == "recorded":
+        second_target = account
+        left, marker, never_read = last, 2, first
+    elif second == "discarded":
+        second_target = call_then_end(pre, account, "revert")
+        left, marker, never_read = first, 1, last
+    else:
+        raise ValueError(second)
+    storage = Storage()
+    caller = pre.deploy_contract(
+        code=Op.MSTORE(0, first)
+        + Op.SSTORE(
+            storage.store_next(1, "first instruction"),
+            Op.CALL(address=account, args_size=32),
+        )
+        + Op.MSTORE(0, last)
+        + Op.SSTORE(
+            storage.store_next(
+                int(second == "recorded"), "second instruction's call"
+            ),
+            Op.CALL(gas=1_000_000, address=second_target, args_size=32),
+        ),
+        storage=storage.canary(),
+    )
+    indicator = DelegationDesignation.ECDSA_DISABLED.designate(left)
+    blockchain_test(
+        pre=pre,
+        blocks=[
+            Block(
+                txs=[
+                    Transaction(sender=relayer, to=caller),
+                    Transaction(sender=relayer, to=account),
+                ],
+                expected_block_access_list=BlockAccessListExpectation(
+                    account_expectations={
+                        account: BalAccountExpectation(
+                            code_changes=[
+                                BalCodeChange(
+                                    block_access_index=1, new_code=indicator
+                                )
+                            ]
+                        ),
+                        left: BalAccountExpectation.empty(),
+                        never_read: None,
+                    }
+                ),
+            )
+        ],
+        post={
+            caller: Account(storage=storage),
+            account: Account(code=indicator, storage={1: 1, 2: marker}),
+        },
+    )

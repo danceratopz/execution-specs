@@ -46,6 +46,21 @@ State gas budget of the probe frames, distinct from the framework
 default so a probe reading its own frame's budget pins the right one.
 """
 
+UINT64_OVERFLOW = 2**64
+"""
+The smallest operand that does not fit 64 bits. A client that truncates
+an operand to its low 64 bits reads `UINT64_OVERFLOW + n` as `n`.
+"""
+
+UINT256_MAX = 2**256 - 1
+"""The largest operand."""
+
+SENTINEL = 0xDEAD
+"""
+Value a witness slot holds before the probe runs, so a stored zero is
+told apart from a probe that halted before its store.
+"""
+
 MAX_PRIORITY_FEE = 7
 MAX_FEE = 1_000_000_000
 
@@ -422,6 +437,30 @@ def test_frameparam_gas_used(
         ),
         pytest.param(3, Spec.FRAMEPARAM_MODE, id="frame_index_out_of_bounds"),
         pytest.param(0, 0x0C, id="undefined_param"),
+        # Wide operands whose low 64 bits are a valid frame index or
+        # selector, so a client that truncates them reads a value.
+        pytest.param(
+            UINT64_OVERFLOW - 1,
+            Spec.FRAMEPARAM_MODE,
+            id="frame_index_2_64_minus_1",
+        ),
+        pytest.param(
+            UINT64_OVERFLOW,
+            Spec.FRAMEPARAM_MODE,
+            id="frame_index_2_64",
+        ),
+        pytest.param(
+            UINT256_MAX,
+            Spec.FRAMEPARAM_MODE,
+            id="frame_index_max",
+        ),
+        pytest.param(
+            0,
+            UINT64_OVERFLOW + Spec.FRAMEPARAM_MODE,
+            id="param_2_64_plus_mode",
+        ),
+        pytest.param(0, UINT64_OVERFLOW - 1, id="param_2_64_minus_1"),
+        pytest.param(0, UINT256_MAX, id="param_max"),
     ],
 )
 def test_frameparam_halts(
@@ -492,6 +531,40 @@ def test_frameparam_halts(
             Op.FRAMEDATACOPY(0, 0, 32, 3),
             id="framedatacopy_frame_index_out_of_bounds",
         ),
+        # Wide operands whose low 64 bits are a valid selector or frame
+        # index, so a client that truncates them reads a value.
+        pytest.param(
+            Op.POP(Op.TXPARAM(UINT64_OVERFLOW - 1)),
+            id="txparam_2_64_minus_1",
+        ),
+        pytest.param(
+            Op.POP(Op.TXPARAM(UINT64_OVERFLOW + Spec.TXPARAM_TYPE)),
+            id="txparam_2_64_plus_type",
+        ),
+        pytest.param(
+            Op.POP(Op.TXPARAM(UINT64_OVERFLOW + Spec.TXPARAM_FRAME_COUNT)),
+            id="txparam_2_64_plus_frame_count",
+        ),
+        pytest.param(
+            Op.POP(Op.TXPARAM(UINT256_MAX)),
+            id="txparam_max",
+        ),
+        pytest.param(
+            Op.POP(Op.FRAMEDATALOAD(0, UINT64_OVERFLOW + 2)),
+            id="framedataload_frame_index_2_64_plus_2",
+        ),
+        pytest.param(
+            Op.POP(Op.FRAMEDATALOAD(0, UINT256_MAX)),
+            id="framedataload_frame_index_max",
+        ),
+        pytest.param(
+            Op.FRAMEDATACOPY(0, 0, 32, UINT64_OVERFLOW + 2),
+            id="framedatacopy_frame_index_2_64_plus_2",
+        ),
+        pytest.param(
+            Op.FRAMEDATACOPY(0, 0, 32, UINT256_MAX),
+            id="framedatacopy_frame_index_max",
+        ),
     ],
 )
 def test_introspection_halts(
@@ -540,6 +613,13 @@ def test_introspection_halts(
         ),
         pytest.param(2, 64, 0, id="past_the_end"),
         pytest.param(1, 0, 0, id="empty_frame_data"),
+        # Offsets at and beyond 64 bits read as zeroes like any offset
+        # past the end. A client that truncates the offset reads the
+        # data at its low 64 bits instead.
+        pytest.param(2, UINT64_OVERFLOW - 1, 0, id="offset_2_64_minus_1"),
+        pytest.param(2, UINT64_OVERFLOW, 0, id="offset_2_64"),
+        pytest.param(2, UINT64_OVERFLOW + 8, 0, id="offset_2_64_plus_8"),
+        pytest.param(2, UINT256_MAX, 0, id="offset_max"),
     ],
 )
 def test_framedataload(
@@ -556,7 +636,8 @@ def test_framedataload(
     sender = pre.fund_eoa()
     probe = pre.deploy_contract(
         code=Op.SSTORE(SLOT_RESULT, Op.FRAMEDATALOAD(offset, frame_index))
-        + Op.STOP
+        + Op.STOP,
+        storage={SLOT_RESULT: SENTINEL},
     )
 
     state_test(
@@ -596,4 +677,59 @@ def test_framedatacopy(
                 }
             )
         },
+    )
+
+
+@pytest.mark.parametrize(
+    "memory_offset,data_offset,length,expected",
+    [
+        # Offsets at and beyond 64 bits copy zeroes like any offset past
+        # the end. A client that truncates the offset copies the data at
+        # its low 64 bits instead.
+        pytest.param(0, UINT64_OVERFLOW - 1, 32, 0, id="offset_2_64_minus_1"),
+        pytest.param(
+            0, UINT64_OVERFLOW - 31, 32, 0, id="offset_2_64_minus_31"
+        ),
+        pytest.param(0, UINT64_OVERFLOW, 32, 0, id="offset_2_64"),
+        pytest.param(0, UINT64_OVERFLOW + 8, 32, 0, id="offset_2_64_plus_8"),
+        pytest.param(0, UINT256_MAX, 32, 0, id="offset_max"),
+        # A zero length copy expands no memory and charges no copy cost,
+        # whatever its offsets, and leaves memory untouched.
+        pytest.param(
+            UINT256_MAX,
+            UINT256_MAX,
+            0,
+            UINT256_MAX,
+            id="zero_length_max_offsets",
+        ),
+    ],
+)
+def test_framedatacopy_large_offsets(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    memory_offset: int,
+    data_offset: int,
+    length: int,
+    expected: int,
+) -> None:
+    """
+    Copy through `FRAMEDATACOPY` from data offsets that do not fit 64
+    bits, and with offsets at the maximum but a zero length.
+
+    The probe fills the first memory word with ones before the copy, so
+    the stored word shows how many bytes the copy wrote.
+    """
+    sender = pre.fund_eoa()
+    probe = pre.deploy_contract(
+        code=Op.MSTORE(0, UINT256_MAX)
+        + Op.FRAMEDATACOPY(memory_offset, data_offset, length, 2)
+        + Op.SSTORE(SLOT_RESULT, Op.MLOAD(0))
+        + Op.STOP,
+        storage={SLOT_RESULT: SENTINEL},
+    )
+
+    state_test(
+        pre=pre,
+        tx=probe_transaction(sender, probe),
+        post={probe: Account(storage={SLOT_RESULT: expected})},
     )

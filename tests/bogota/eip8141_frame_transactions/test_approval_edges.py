@@ -407,6 +407,28 @@ def test_execution_approval_refused_once_granted(
             Spec.APPROVE_EXECUTION_AND_PAYMENT,
             id="both_in_payment_frame",
         ),
+        # Scopes wider than 64 bits whose low bits are the frame's own
+        # flags, so a client that truncates the scope approves.
+        pytest.param(
+            Spec.APPROVE_EXECUTION_AND_PAYMENT,
+            2**64 - 1,
+            id="scope_2_64_minus_1_in_both_frame",
+        ),
+        pytest.param(
+            Spec.APPROVE_EXECUTION_AND_PAYMENT,
+            2**64 + Spec.APPROVE_EXECUTION_AND_PAYMENT,
+            id="both_plus_2_64_in_both_frame",
+        ),
+        pytest.param(
+            Spec.APPROVE_EXECUTION_AND_PAYMENT,
+            2**255 + Spec.APPROVE_EXECUTION_AND_PAYMENT,
+            id="both_plus_2_255_in_both_frame",
+        ),
+        pytest.param(
+            Spec.APPROVE_EXECUTION_AND_PAYMENT,
+            2**256 - 1,
+            id="max_scope_in_both_frame",
+        ),
     ],
 )
 def test_scope_beyond_frame_flags_refused(
@@ -425,15 +447,14 @@ def test_scope_beyond_frame_flags_refused(
         # Approved by the first frame, so the ordering check passes.
         execution_first = True
         top_level_scope = Spec.APPROVE_EXECUTION
-    elif scope in (
-        Spec.APPROVE_EXECUTION,
-        Spec.APPROVE_EXECUTION_AND_PAYMENT,
-    ):
+    elif scope & Spec.APPROVE_EXECUTION:
+        # A refused scope that includes execution leaves both approvals
+        # to a later frame.
         execution_first = False
         top_level_scope = Spec.APPROVE_EXECUTION_AND_PAYMENT
     else:
         raise ValueError(f"unknown scope: {scope!r}")
-    assert scope & ~allowed, "the scope must exceed the frame's flags"
+    assert scope & ~int(allowed), "the scope must exceed the frame's flags"
     call_self = Op.CALL(
         gas=Op.GAS, address=Op.ADDRESS, args_offset=0, args_size=1
     )
@@ -827,6 +848,9 @@ def test_code_after_approve_does_not_run(
         pytest.param(0, 32, id="one_word"),
         pytest.param(0x100, 0x40, id="offset_region"),
         pytest.param(0, 0x4000, id="large_region"),
+        # A zero length region expands no memory, whatever its offset.
+        pytest.param(2**64, 0, id="zero_length_offset_2_64"),
+        pytest.param(2**256 - 1, 0, id="zero_length_max_offset"),
     ],
 )
 @pytest.mark.parametrize(
@@ -853,7 +877,7 @@ def test_approve_memory_expansion_gas(
         offset,
         length,
         Spec.APPROVE_EXECUTION_AND_PAYMENT,
-        new_memory_size=offset + length,
+        new_memory_size=offset + length if length else 0,
     )
     sender = pre.deploy_contract(code=sender_code, balance=FUNDS)
 
@@ -872,6 +896,47 @@ def test_approve_memory_expansion_gas(
         pre=pre,
         tx=tx,
         post={sender: Account(nonce=1 if budget_delta else 2)},
+    )
+
+
+@pytest.mark.parametrize(
+    "offset,length",
+    [
+        pytest.param(0, 2**64, id="length_2_64"),
+        pytest.param(2**64, 1, id="offset_2_64"),
+        pytest.param(2**64 - 1, 1, id="region_ends_at_2_64"),
+        pytest.param(2**256 - 1, 1, id="max_offset"),
+        pytest.param(0, 2**256 - 1, id="max_length"),
+    ],
+)
+@pytest.mark.exception_test
+def test_approve_unaffordable_memory_region(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    offset: int,
+    length: int,
+) -> None:
+    """
+    Test that `APPROVE` with a non-zero length region at or beyond 64
+    bits runs out of gas on its memory expansion, so the `VERIFY` frame
+    halts and the transaction is invalid.
+    """
+    sender = pre.deploy_contract(
+        code=Op.APPROVE(offset, length, Spec.APPROVE_EXECUTION_AND_PAYMENT),
+        balance=FUNDS,
+    )
+
+    tx = Transaction(
+        sender=sender,
+        nonce=1,
+        frames=[Frame.verify()],
+        error=TransactionException.TYPE_6_INVALID_FRAME_EXECUTION,
+    )
+
+    state_test(
+        pre=pre,
+        tx=tx,
+        post={sender: Account(nonce=1)},
     )
 
 

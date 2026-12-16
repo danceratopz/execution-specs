@@ -764,7 +764,8 @@ def process_unchecked_system_transaction(
     tx_env = vm.TransactionEnvironment(
         origin=SYSTEM_ADDRESS,
         gas_limit=SYSTEM_TRANSACTION_GAS,
-        effective_gas_price=block_env.base_fee_per_gas,
+        # A system transaction pays no fee, so its gas price is zero.
+        effective_gas_price=Uint(0),
         execution_gas_grant=SYSTEM_TRANSACTION_GAS,
         state_gas_reservoir=StateGas(
             StateGasCosts.STORAGE_SET * SYSTEM_MAX_SSTORES_PER_CALL

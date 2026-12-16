@@ -13,7 +13,10 @@ import pytest
 from execution_testing import (
     Account,
     Alloc,
+    BalAccountChange,
     Block,
+    BlockAccessList,
+    BlockAccessListExpectation,
     BlockchainTestFiller,
     BlockException,
     BuilderDepositRequest,
@@ -693,4 +696,83 @@ def test_system_contract_delegated_to_empty_account(
             system_contract: Account(code=designator, storage=queued_storage),
             delegate: Account.NONEXISTENT,
         },
+    )
+
+
+@pytest.mark.with_all_system_contract_request_types(
+    selector=lambda cls: issubclass(cls, FeeSystemContractRequest)
+)
+@pytest.mark.parametrize(
+    "has_balance",
+    [
+        pytest.param(False, id="no_account"),
+        pytest.param(True, id="balance_only"),
+    ],
+)
+@pytest.mark.pre_alloc_mutable
+@pytest.mark.exception_test
+def test_system_contract_without_code(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    fork: Fork,
+    request_class: type[FeeSystemContractRequest],
+    has_balance: bool,
+) -> None:
+    """
+    Test that a block is invalid when a request contract it calls at its
+    end has no code.
+    """
+    system_contract = request_class.system_contract_address
+    del pre[system_contract]
+    if has_balance:
+        pre.fund_address(system_contract, 1)
+
+    # The specification stops at the contract without code, so its block
+    # access list lacks that contract and the contracts called after it.
+    # List them as a block that skipped the empty call would: the empty
+    # contract with no access, each later one reading the four slots of its
+    # empty queue. Otherwise the list would be a second defect of the block.
+    empty_contract_bal: BlockAccessListExpectation | None = None
+    if fork.header_bal_hash_required():
+        queue_reads = [
+            request_class.excess_slot,
+            request_class.count_slot,
+            request_class.queue_head_slot,
+            request_class.queue_tail_slot,
+        ]
+        skipped_accounts = [BalAccountChange(address=system_contract)] + [
+            BalAccountChange(
+                address=cls.system_contract_address, storage_reads=queue_reads
+            )
+            for cls in fork.system_contract_request_types()
+            if issubclass(cls, FeeSystemContractRequest)
+            and cls.type > request_class.type
+        ]
+
+        def add_skipped_accounts(bal: BlockAccessList) -> BlockAccessList:
+            present = {account.address for account in bal.root}
+            # A listed contract means the specification called it, so the
+            # block did not stop at the empty one.
+            assert not present & {a.address for a in skipped_accounts}
+            return BlockAccessList(
+                root=sorted(
+                    [*bal.root, *skipped_accounts], key=lambda a: a.address
+                )
+            )
+
+        empty_contract_bal = BlockAccessListExpectation().modify(
+            add_skipped_accounts
+        )
+
+    blockchain_test(
+        pre=pre,
+        blocks=[
+            Block(
+                exception=BlockException.SYSTEM_CONTRACT_EMPTY,
+                expected_block_access_list=empty_contract_bal,
+            )
+        ],
+        post={},
+        # Every block calls the contract, so no block can follow.
+        sync_block=False,
     )
